@@ -1,0 +1,55 @@
+# Build products and downloaded rclone releases
+/target/
+/rclone
+/rclone.COPYING
+rclone-v*.zip
+
+# Local project documentation and agent instructions
+/docs/
+AGENTS.md
+
+# Local tooling and caches
+/.agents/
+/.aws/
+/.codex/
+/.idea/
+/.vscode/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.swp
+
+# Credentials and machine-local configuration
+.env
+.env.*
+/.config/
+/.local/
+/secrets/
+/credentials/
+google-auth/
+rclone.conf
+rclone.conf.*
+client_secret*.json
+oauth*.json
+*credentials*.json
+*token*.json
+service-account*.json
+service_account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Application data, sync history and local diagnostics
+/drive-desktop/
+drive-pair-*/
+web-shortcuts/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+instance.lock
+pair.lock
