@@ -6,6 +6,7 @@ rclone-v*.zip
 
 # Local project documentation and agent instructions
 /docs/
+/Docs/
 AGENTS.md
 
 # Local tooling and caches
