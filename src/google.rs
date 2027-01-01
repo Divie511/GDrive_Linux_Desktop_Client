@@ -7,7 +7,7 @@ mod storage;
 pub mod sync;
 
 use crate::{
-    rclone::{Cancellation, Engine},
+    rclone::{Cancellation, Engine, TransferProgress},
     state::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -21,6 +21,11 @@ use serde_json::Value;
 use std::{path::Path, time::Duration};
 
 pub use storage::{Account, saved_account};
+
+pub enum SyncEvent {
+    Started,
+    Progress(TransferProgress),
+}
 
 const SCOPE: &str = "https://www.googleapis.com/auth/drive";
 

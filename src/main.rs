@@ -2,7 +2,7 @@ use adw::prelude::*;
 use drive_desktop::google::first_sync::{self, Review, Status};
 use drive_desktop::google::online;
 use drive_desktop::google::picker;
-use drive_desktop::google::{self, Account, sync as drive_sync};
+use drive_desktop::google::{self, Account, SyncEvent, sync as drive_sync};
 use drive_desktop::rclone;
 use drive_desktop::state;
 use gtk::{gio, glib};
@@ -46,6 +46,7 @@ enum Event {
     SyncStatus(Result<Status, String>),
     SyncReview(Result<Review, String>),
     SyncStarted(sync_setup::Pass),
+    SyncProgress(rclone::TransferProgress),
     SyncFinished(
         sync_setup::Pass,
         Result<rclone::Outcome, String>,
@@ -144,6 +145,7 @@ fn build_window(app: &adw::Application) -> (mpsc::Sender<Request>, JoinHandle<()
     group.add(&folder);
     let sync = sync_setup::Controls::new();
     group.add(sync.row());
+    group.add(sync.progress_row());
     group.add(sync.automatic_row());
     content.append(&group);
     let documents = online_documents::Controls::new();
@@ -203,6 +205,13 @@ fn build_window(app: &adw::Application) -> (mpsc::Sender<Request>, JoinHandle<()
             |store: &state::Store| first_sync::status(store).map_err(|e| e.to_string());
         let send_sync_status = |store: &state::Store| {
             let _ = events.send_blocking(Event::SyncStatus(load_sync_status(store)));
+        };
+        let send_sync_event = |pass, event| {
+            let event = match event {
+                SyncEvent::Started => Event::SyncStarted(pass),
+                SyncEvent::Progress(progress) => Event::SyncProgress(progress),
+            };
+            let _ = events.send_blocking(event);
         };
         send_sync_status(&store);
         let _ = events.send_blocking(Event::Automatic(
@@ -274,8 +283,8 @@ fn build_window(app: &adw::Application) -> (mpsc::Sender<Request>, JoinHandle<()
                 Request::StartSync(cancel) => {
                     let pass = sync_setup::Pass::First;
                     let result = match prepared.take() {
-                        Some(plan) => first_sync::start(&mut store, plan, &cancel, || {
-                            let _ = events.send_blocking(Event::SyncStarted(pass));
+                        Some(plan) => first_sync::start(&mut store, plan, &cancel, |event| {
+                            send_sync_event(pass, event);
                         })
                         .map_err(|e| e.to_string()),
                         None => Err("Open the first sync review again before starting.".into()),
@@ -284,8 +293,8 @@ fn build_window(app: &adw::Application) -> (mpsc::Sender<Request>, JoinHandle<()
                 }
                 Request::RunSync(cancel) => {
                     let pass = sync_setup::Pass::Normal;
-                    let result = drive_sync::run(&mut store, &cancel, || {
-                        let _ = events.send_blocking(Event::SyncStarted(pass));
+                    let result = drive_sync::run(&mut store, &cancel, |event| {
+                        send_sync_event(pass, event);
                     })
                     .map_err(|error| error.to_string());
                     Event::SyncFinished(pass, result, load_sync_status(&store))
@@ -482,6 +491,7 @@ fn build_window(app: &adw::Application) -> (mpsc::Sender<Request>, JoinHandle<()
                         choose_drive.set_sensitive(false);
                         sync.started(pass);
                     }
+                    Event::SyncProgress(progress) => sync.show_progress(progress),
                     Event::SyncFinished(pass, result, status) => {
                         documents.set_can_save(matches!(status, Ok(Status::Ready)));
                         sync.finished(pass, result, status);

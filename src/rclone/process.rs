@@ -1,3 +1,4 @@
+use super::TransferProgress;
 use anyhow::{Context, Result};
 use std::{
     collections::VecDeque,
@@ -82,6 +83,7 @@ struct Output {
     record: Vec<u8>,
     oversized_record: bool,
     deletion_safety_stop: bool,
+    latest: Option<TransferProgress>,
 }
 
 impl Output {
@@ -92,6 +94,7 @@ impl Output {
             record: Vec::new(),
             oversized_record: false,
             deletion_safety_stop: false,
+            latest: None,
         }
     }
 
@@ -126,8 +129,13 @@ impl Output {
 
     fn observe(&mut self, byte: u8) {
         if byte == b'\n' {
-            if !self.oversized_record {
-                self.deletion_safety_stop |= is_deletion_stop(&self.record);
+            if !self.oversized_record
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.record)
+            {
+                self.deletion_safety_stop |= is_deletion_stop(&value);
+                if let Some(progress) = transfer_progress(&value) {
+                    self.latest = Some(progress);
+                }
             }
             self.record.clear();
             self.oversized_record = false;
@@ -142,10 +150,18 @@ impl Output {
     }
 }
 
-fn is_deletion_stop(record: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(record) else {
-        return false;
-    };
+fn transfer_progress(value: &serde_json::Value) -> Option<TransferProgress> {
+    // rclone 1.76 emits aggregate stats beside a message and per-file details.
+    // Never forward those strings, or derive counters from their display text.
+    let stats = &value["stats"];
+    let bytes = stats["bytes"].as_u64()?;
+    let total_bytes = stats["totalBytes"]
+        .as_u64()
+        .filter(|&total| total > 0 && total >= bytes);
+    Some(TransferProgress { bytes, total_bytes })
+}
+
+fn is_deletion_stop(value: &serde_json::Value) -> bool {
     value["level"] == "error"
         && value["object"] == "Safety abort"
         && value["msg"]
@@ -168,14 +184,15 @@ fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn run(
+#[cfg(test)]
+fn run(
     executable: &Path,
     args: &[OsString],
     timeout: Duration,
     grace: Duration,
     cancel: &Cancellation,
 ) -> Result<RunResult> {
-    run_with_lease(executable, args, timeout, grace, cancel, None)
+    run_with_lease(executable, args, timeout, grace, cancel, None, |_| {})
 }
 
 pub(super) fn run_with_lease(
@@ -185,6 +202,7 @@ pub(super) fn run_with_lease(
     grace: Duration,
     cancel: &Cancellation,
     lease: Option<&File>,
+    mut progress: impl FnMut(TransferProgress),
 ) -> Result<RunResult> {
     if cancel.requested() {
         return Ok(RunResult {
@@ -286,11 +304,23 @@ pub(super) fn run_with_lease(
             signal_group(&child.0, libc::SIGKILL);
             forced = true;
         }
+        // --stats 1s normally produces one record per second on stderr.
+        // Coalesce bursts within a drain and never wait for another sample.
+        if stop.is_none()
+            && let Some(sample) = err.latest.take()
+        {
+            progress(sample);
+        }
         thread::sleep(Duration::from_millis(10));
     };
     // Read buffered bytes without waiting for EOF from descendants.
     out.drain(&mut stdout)?;
     err.drain(&mut stderr)?;
+    if stop.is_none()
+        && let Some(sample) = err.latest.take()
+    {
+        progress(sample);
+    }
     let outcome = stop
         .map(|(_, reason)| reason)
         .unwrap_or_else(|| match status.code() {
@@ -321,10 +351,112 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn bounded_stats_records_coalesce_and_discard_file_details() {
+        // Reduced from a rate-limited local bisync with rclone 1.76.0.
+        let record = br#"{"level":"info","stats":{"bytes":524288,"totalBytes":900000,"transferring":[{"bytes":12,"name":"sample","percentage":58}]},"source":"accounting/stats.go:554"}"#;
+        let mut output = Output::new();
+        output.drain(&mut record.as_slice()).unwrap();
+        assert_eq!(output.latest, None);
+        output.drain(&mut &b"\n"[..]).unwrap();
+        assert_eq!(
+            output.latest.take(),
+            Some(TransferProgress {
+                bytes: 524288,
+                total_bytes: Some(900000)
+            })
+        );
+
+        // An oversized line cannot inject a valid JSON suffix, and the next
+        // line can still be read.
+        let mut data = vec![b' '; RECORD_LIMIT + 1];
+        data.extend(record);
+        data.push(b'\n');
+        output.drain(&mut data.as_slice()).unwrap();
+        assert_eq!(output.latest, None);
+        output
+            .drain(&mut &b"{\"stats\":{\"bytes\":1}}\ninvalid\n{\"stats\":{\"bytes\":2}}\n"[..])
+            .unwrap();
+        assert_eq!(
+            output.latest,
+            Some(TransferProgress {
+                bytes: 2,
+                total_bytes: None
+            })
+        );
+    }
+
+    #[test]
+    fn stats_require_unsigned_bytes_and_treat_unusable_totals_as_unknown() {
+        use serde_json::json;
+        for stats in [
+            json!({}),
+            json!({"bytes":-1}),
+            json!({"bytes":"4"}),
+            json!({"bytes":1.5}),
+        ] {
+            assert_eq!(transfer_progress(&json!({"stats":stats})), None);
+        }
+        for total in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(3),
+            json!("5"),
+            json!(5.5),
+        ] {
+            assert_eq!(
+                transfer_progress(&json!({"stats":{"bytes":4,"totalBytes":total}})),
+                Some(TransferProgress {
+                    bytes: 4,
+                    total_bytes: None
+                })
+            );
+        }
+        assert_eq!(
+            transfer_progress(&json!({"stats":{"bytes":0,"totalBytes":0}})),
+            Some(TransferProgress {
+                bytes: 0,
+                total_bytes: None
+            })
+        );
+    }
+
+    #[test]
+    fn only_stderr_reports_progress_and_final_stats_do_not_override_failure() {
+        let _test_guard = super::super::TEST_EXEC_LOCK.lock().unwrap();
+        let (_dir, path) = script(
+            r#"echo '{"stats":{"bytes":99}}'
+echo '{"stats":{"bytes":4,"totalBytes":4}}' >&2
+exit 1"#,
+        );
+        let mut samples = Vec::new();
+        let result = run_with_lease(
+            &path,
+            &[],
+            Duration::from_secs(2),
+            Duration::ZERO,
+            &Cancellation::default(),
+            None,
+            |sample| samples.push(sample),
+        )
+        .unwrap();
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert_eq!(
+            samples,
+            [TransferProgress {
+                bytes: 4,
+                total_bytes: Some(4)
+            }]
+        );
+    }
+
+    #[test]
     fn safety_observation_survives_truncation_and_rejects_unstructured_text() {
         let record = br#"{"level":"error","object":"Safety abort","msg":"too many deletes (>50%, 6 of 8) on Path2","source":"bisync/deltas.go:572"}"#;
-        assert!(is_deletion_stop(record));
-        assert!(!is_deletion_stop(b"Safety abort: too many deletes"));
+        assert!(is_deletion_stop(&serde_json::from_slice(record).unwrap()));
+        assert!(!is_deletion_stop(&serde_json::json!(
+            "Safety abort: too many deletes"
+        )));
         let mut output = Output::new();
         for byte in record.iter().copied().chain(*b"\n") {
             output.observe(byte);

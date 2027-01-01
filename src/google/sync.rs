@@ -1,4 +1,4 @@
-use super::{first_sync, picker, storage};
+use super::{SyncEvent, first_sync, picker, storage};
 use crate::{
     rclone::{
         Cancellation, DrivePairPaths, DriveSyncMode, Engine, Outcome, PINNED_VERSION, PairState,
@@ -132,7 +132,11 @@ pub fn set_automatic(store: &Store, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run(store: &mut Store, cancel: &Cancellation, started: impl FnOnce()) -> Result<Outcome> {
+pub fn run(
+    store: &mut Store,
+    cancel: &Cancellation,
+    notify: impl FnMut(SyncEvent),
+) -> Result<Outcome> {
     ensure!(!cancel.requested(), "Sync cancelled before any transfer.");
     let pair = SavedPair::ready(store)?;
     pair.check_work(store)?;
@@ -157,7 +161,7 @@ pub fn run(store: &mut Store, cancel: &Cancellation, started: impl FnOnce()) -> 
         &connection.config_path(store),
         &selection.id,
         cancel,
-        started,
+        notify,
     )
 }
 
@@ -168,7 +172,7 @@ fn run_verified(
     config: &Path,
     folder_id: &str,
     cancel: &Cancellation,
-    started: impl FnOnce(),
+    mut notify: impl FnMut(SyncEvent),
 ) -> Result<Outcome> {
     let lease = store.child_lease()?;
     pair.check_local(store)?;
@@ -176,7 +180,7 @@ fn run_verified(
     ensure!(!cancel.requested(), "Sync cancelled before any transfer.");
 
     let run = store.begin_run(pair.id, false)?;
-    started();
+    notify(SyncEvent::Started);
     let result = engine.sync_drive_pair(
         DrivePairPaths {
             config,
@@ -187,6 +191,7 @@ fn run_verified(
         DriveSyncMode::Normal,
         &lease,
         cancel,
+        |progress| notify(SyncEvent::Progress(progress)),
     );
     match result {
         Ok(mut result) => {
@@ -269,6 +274,7 @@ mod tests {
                 DriveSyncMode::Initialize,
                 &store.child_lease().unwrap(),
                 &cancel,
+                |_| {},
             )
             .unwrap();
         assert_eq!(initial.outcome, Outcome::Success, "{}", initial.stderr);
@@ -312,7 +318,11 @@ mod tests {
                 &config,
                 "leaf",
                 &cancelled,
-                || cancelled.request()
+                |event| {
+                    if matches!(event, SyncEvent::Started) {
+                        cancelled.request();
+                    }
+                }
             )
             .unwrap(),
             Outcome::Cancelled
@@ -321,9 +331,23 @@ mod tests {
         fs::write(local.join("new local.txt"), "upload").unwrap();
         fs::write(cloud.join("new cloud.txt"), "download").unwrap();
         fs::remove_file(local.join("removed.txt")).unwrap();
-        let result =
-            run_verified(&mut store, &engine, saved, &config, "leaf", &cancel, || {}).unwrap();
+        let mut progress_seen = false;
+        let result = run_verified(
+            &mut store,
+            &engine,
+            saved,
+            &config,
+            "leaf",
+            &cancel,
+            |event| {
+                if let SyncEvent::Progress(progress) = event {
+                    progress_seen |= progress.bytes > 0 && progress.total_bytes.is_some();
+                }
+            },
+        )
+        .unwrap();
         assert_eq!(result, Outcome::Success);
+        assert!(progress_seen);
         assert_eq!(
             fs::read_to_string(cloud.join("new local.txt")).unwrap(),
             "upload"

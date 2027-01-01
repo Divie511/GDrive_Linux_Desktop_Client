@@ -1,4 +1,4 @@
-use super::{google_agent, google_metadata, picker, storage, verify_account};
+use super::{SyncEvent, google_agent, google_metadata, picker, storage, verify_account};
 use crate::{
     rclone::{
         Cancellation, DrivePairPaths, DriveSyncMode, Engine, Outcome, PINNED_VERSION, PairState,
@@ -23,12 +23,58 @@ pub enum Status {
     ChooseLocalFolder,
     CanReview,
     Ready,
-    Held,
+    Held(Recovery),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    DeletionGuard,
+    EngineSafetyStop,
+    UnconfirmedDownload,
+    Cancelled,
+    Interrupted,
+    TimedOut,
+    Unknown,
+    BeforeLaunch,
+    InvalidInvocation,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Recovery {
+    pub first_sync: bool,
+    pub reason: StopReason,
+}
+
+impl Recovery {
+    fn from_run(run: &crate::state::RunSummary) -> Self {
+        let reason = match (run.outcome.as_str(), run.exit_code) {
+            // Exit 1 with an attention outcome means the supervisor saw the
+            // structured deletion guard. Plain exit 1 is recorded as failed.
+            ("attention", Some(1)) => StopReason::DeletionGuard,
+            ("attention", Some(0)) if run.mode == "initialize" => StopReason::UnconfirmedDownload,
+            ("attention", _) => StopReason::EngineSafetyStop,
+            ("cancelled", _) if run.exit_code.is_none() && run.signal.is_none() => {
+                StopReason::BeforeLaunch
+            }
+            ("cancelled", _) => StopReason::Cancelled,
+            ("interrupted", _) => StopReason::Interrupted,
+            ("timeout", _) => StopReason::TimedOut,
+            ("unknown" | "running", _) => StopReason::Unknown,
+            ("not_started", _) => StopReason::BeforeLaunch,
+            ("invalid", _) => StopReason::InvalidInvocation,
+            _ => StopReason::Failed,
+        };
+        Self {
+            first_sync: run.mode == "initialize",
+            reason,
+        }
+    }
 }
 
 impl Status {
     pub fn folders_locked(&self) -> bool {
-        matches!(self, Self::Ready | Self::Held)
+        matches!(self, Self::Ready | Self::Held(_))
     }
 }
 
@@ -40,11 +86,22 @@ pub fn status(store: &Store) -> Result<Status> {
                 row.get(0)
             })?;
     if has_pair {
-        let (_, _, state) = store.load_single_pair()?;
+        let (pair, _, state) = store.load_single_pair()?;
         return Ok(if state == PairState::Ready {
             Status::Ready
         } else {
-            Status::Held
+            let recovery = store
+                .recent_runs()?
+                .into_iter()
+                .find(|run| run.pair_id == pair)
+                .map_or(
+                    Recovery {
+                        first_sync: false,
+                        reason: StopReason::Unknown,
+                    },
+                    |run| Recovery::from_run(&run),
+                );
+            Status::Held(recovery)
         });
     }
     if picker::saved_selection(store)?.is_none() {
@@ -96,7 +153,7 @@ pub fn start(
     store: &mut Store,
     prepared: Prepared,
     cancel: &Cancellation,
-    started: impl FnOnce(),
+    notify: impl FnMut(SyncEvent),
 ) -> Result<Outcome> {
     store.ensure_setup_editable()?;
     ensure!(
@@ -127,7 +184,7 @@ pub fn start(
         &connection.account,
         &prepared,
         cancel,
-        started,
+        notify,
     )
 }
 
@@ -137,7 +194,7 @@ fn initialize_with_journal(
     account: &storage::Account,
     prepared: &Prepared,
     cancel: &Cancellation,
-    started: impl FnOnce(),
+    mut notify: impl FnMut(SyncEvent),
 ) -> Result<Outcome> {
     let local = &prepared.review.local_path;
     let folder = &prepared.selection.id;
@@ -172,7 +229,7 @@ fn initialize_with_journal(
         store.finish_run(run, None, false)?;
         return Err(error);
     }
-    started();
+    notify(SyncEvent::Started);
     let result = engine
         .sync_drive_pair(
             DrivePairPaths {
@@ -184,6 +241,7 @@ fn initialize_with_journal(
             DriveSyncMode::Initialize,
             &lease,
             cancel,
+            |progress| notify(SyncEvent::Progress(progress)),
         )
         .map(|mut result| {
             if result.outcome == Outcome::Success
@@ -345,6 +403,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn held_pair_recovers_the_recorded_reason_after_restart() {
+        for (result, expected) in [
+            (
+                Some(RunResult {
+                    outcome: Outcome::NeedsAttention,
+                    exit_code: Some(1),
+                    signal: None,
+                    forced_stop: false,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    output_truncated: false,
+                    deletion_safety_stop: true,
+                }),
+                StopReason::DeletionGuard,
+            ),
+            (None, StopReason::Unknown),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let mut store = Store::open(fixture.path()).unwrap();
+            let run = store.reserve_initial_run("{}").unwrap();
+            if let Some(result) = result {
+                store.finish_run(run, Some(&result), true).unwrap();
+            }
+            drop(store);
+
+            let reopened = Store::open(fixture.path()).unwrap();
+            let status = status(&reopened).unwrap();
+            assert!(status.folders_locked());
+            assert!(matches!(
+                status,
+                Status::Held(Recovery { first_sync: true, reason }) if reason == expected
+            ));
+        }
+    }
+
+    #[test]
     #[ignore = "requires pinned rclone; uses local alias only"]
     fn confirmed_first_sync_copies_files_and_commits_the_result() {
         let fixture = tempfile::tempdir().unwrap();
@@ -393,9 +487,16 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        let run = initialize_with_journal(&mut store, &engine, &account, &prepared, &cancel, || {})
+        let mut progress_seen = false;
+        let run =
+            initialize_with_journal(&mut store, &engine, &account, &prepared, &cancel, |event| {
+                if let SyncEvent::Progress(progress) = event {
+                    progress_seen |= progress.bytes > 0 && progress.total_bytes.is_some();
+                }
+            })
             .unwrap();
         assert_eq!(run, Outcome::Success);
+        assert!(progress_seen);
         assert_eq!(
             fs::read(local.join("test file.txt")).unwrap(),
             b"disposable file"

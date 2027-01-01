@@ -15,6 +15,13 @@ use std::{
 
 pub const PINNED_VERSION: &str = "rclone v1.76.0";
 
+/// Aggregate counters only. The estimated total can change as bisync finds work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
 pub(crate) struct DrivePairPaths<'a> {
     pub config: &'a Path,
     pub folder_id: &'a str,
@@ -88,6 +95,17 @@ impl Engine {
         cancel: &Cancellation,
         lease: Option<&File>,
     ) -> Result<RunResult> {
+        self.execute_observed(args, timeout, cancel, lease, |_| {})
+    }
+
+    fn execute_observed(
+        &self,
+        args: &[OsString],
+        timeout: Duration,
+        cancel: &Cancellation,
+        lease: Option<&File>,
+        progress: impl FnMut(TransferProgress),
+    ) -> Result<RunResult> {
         let _guard = self
             .gate
             .try_lock()
@@ -97,12 +115,15 @@ impl Engine {
         } else {
             Duration::ZERO
         };
-        match lease {
-            Some(lease) => {
-                process::run_with_lease(&self.executable, args, timeout, grace, cancel, Some(lease))
-            }
-            None => process::run(&self.executable, args, timeout, grace, cancel),
-        }
+        process::run_with_lease(
+            &self.executable,
+            args,
+            timeout,
+            grace,
+            cancel,
+            lease,
+            progress,
+        )
     }
 
     pub(crate) fn verify_drive_config(
@@ -208,6 +229,7 @@ impl Engine {
         mode: DriveSyncMode,
         lease: &File,
         cancel: &Cancellation,
+        progress: impl FnMut(TransferProgress),
     ) -> Result<RunResult> {
         let mut args = vec![
             "bisync".into(),
@@ -218,13 +240,15 @@ impl Engine {
             "--use-json-log".into(),
             "--log-level".into(),
             "INFO".into(),
+            "--stats".into(),
+            "1s".into(),
         ];
         if matches!(mode, DriveSyncMode::Initialize) {
             args.push("--resync".into());
         }
         args.extend(drive_sync_scope(pair.config, pair.folder_id));
         // Transfers can take time. The user can request the standard graceful stop.
-        self.execute_with_lease(&args, Duration::MAX, cancel, Some(lease))
+        self.execute_observed(&args, Duration::MAX, cancel, Some(lease), progress)
     }
 }
 
